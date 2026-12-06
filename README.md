@@ -102,3 +102,7 @@ Testing from Terminal on a Mac without installing: `bash dist/convert.sh file1.p
 ## Uninstall
 
 Delete `~/Library/Services/Convert PDF for Miro.workflow`.
+
+## Licence
+
+MIT. See `LICENSE`.

@@ -104,6 +104,7 @@ with zipfile.ZipFile(zpath, "w", zipfile.ZIP_DEFLATED) as z:
         z.write(p, p.relative_to(OUT))
     z.write(OUT / "README.md", "README.md")
     z.write(ROOT / "CHANGELOG.md", "CHANGELOG.md")
+    z.write(ROOT / "LICENSE", "LICENSE")
     (OUT / "render_page.js").write_text(js)
     z.write(OUT / "render_page.js", "source/render_page.js")
     z.write(OUT / "convert.sh", "source/convert.sh")

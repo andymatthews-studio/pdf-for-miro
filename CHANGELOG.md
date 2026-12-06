@@ -13,6 +13,7 @@ First studio release.
 - Rotation, crop box and PDF annotations (Bluebeam, Acrobat) honoured.
 - Each page rendered in its own process to keep memory flat on large sets.
 - Notification on start (multipage) and finish; output revealed in Finder; failures listed in one dialog.
+- Released under the MIT licence.
 
 ### Decisions behind v1.0
 
