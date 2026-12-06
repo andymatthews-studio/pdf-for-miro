@@ -1,0 +1,412 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AMApplicationBuild</key>
+	<string>523</string>
+	<key>AMApplicationVersion</key>
+	<string>2.10</string>
+	<key>AMDocumentVersion</key>
+	<string>2</string>
+	<key>actions</key>
+	<array>
+		<dict>
+			<key>action</key>
+			<dict>
+				<key>AMAccepts</key>
+				<dict>
+					<key>Container</key>
+					<string>List</string>
+					<key>Optional</key>
+					<true/>
+					<key>Types</key>
+					<array>
+						<string>com.apple.cocoa.string</string>
+					</array>
+				</dict>
+				<key>AMActionVersion</key>
+				<string>2.0.3</string>
+				<key>AMApplication</key>
+				<array>
+					<string>Automator</string>
+				</array>
+				<key>AMParameterProperties</key>
+				<dict>
+					<key>COMMAND_STRING</key>
+					<dict/>
+					<key>CheckedForUserDefaultShell</key>
+					<dict/>
+					<key>inputMethod</key>
+					<dict/>
+					<key>shell</key>
+					<dict/>
+					<key>source</key>
+					<dict/>
+				</dict>
+				<key>AMProvides</key>
+				<dict>
+					<key>Container</key>
+					<string>List</string>
+					<key>Types</key>
+					<array>
+						<string>com.apple.cocoa.string</string>
+					</array>
+				</dict>
+				<key>ActionBundlePath</key>
+				<string>/System/Library/Automator/Run Shell Script.action</string>
+				<key>ActionName</key>
+				<string>Run Shell Script</string>
+				<key>ActionParameters</key>
+				<dict>
+					<key>COMMAND_STRING</key>
+					<string>#!/bin/bash
+# PDF for Miro v1.0 - Finder Quick Action
+# Converts each selected PDF to one image per page, sized to Miro's limits.
+# Single page: "&lt;name&gt;_Miro.png" next to the PDF. Multipage: folder "&lt;name&gt;_Miro" with "&lt;name&gt;_p01.png" etc.
+# Each page is rendered in its own process so memory stays flat on large drawing sets.
+
+VERSION="1.0"
+JS="$(mktemp -t pdf_for_miro)" || exit 1
+trap 'rm -f "$JS"' EXIT
+cat &gt; "$JS" &lt;&lt;'END_OF_JXA'
+// PDF for Miro v1.0 - page renderer (JavaScript for Automation, macOS built-ins only)
+// Usage:
+//   osascript -l JavaScript render_page.js info &lt;file.pdf&gt;
+//       -&gt; prints page count
+//   osascript -l JavaScript render_page.js page &lt;file.pdf&gt; &lt;pageIndex&gt; &lt;outBasePath&gt;
+//       -&gt; renders one page, writes &lt;outBasePath&gt;.png (or .jpg if the PNG is too big), prints the path
+
+ObjC.import('Foundation');
+ObjC.import('AppKit');
+ObjC.import('Quartz'); // PDFKit
+
+// Studio settings: legible drawings, light boards.
+// Each page gets at least MIN_DPI or MIN_LONG_PX (whichever is larger),
+// but never more than MAX_LONG_PX or MAX_DPI.
+var MIN_LONG_PX   = 3000;              // A4, A3: 3000 px long edge
+var MIN_DPI       = 150;               // A2, A1: 150 dpi
+var MAX_LONG_PX   = 5000;              // A0 and larger: capped at 5000 px
+var MAX_DPI       = 300;               // stops small pages (A5 etc.) being upscaled
+var PNG_MAX_BYTES_PER_MP = 0.5 * 1024 * 1024; // above this, try JPEG (photo-heavy pages)
+var JPEG_QUALITY  = 0.85;
+
+// Miro hard limits: 30 MB per file, 32 MP, 8192 x 4096 px.
+var MIRO_SHORT_PX = 4096;
+var MIRO_PIXELS   = 31500000;
+var MIRO_BYTES    = 28 * 1024 * 1024;
+
+var CROP_BOX = 1;                     // kPDFDisplayBoxCropBox
+var PNG = 4, JPEG = 3;                // NSBitmapImageFileType
+var INTERP_HIGH = 3;                  // NSImageInterpolationHigh
+
+function openDoc(path) {
+  var doc = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(path));
+  if (doc.isNil()) throw new Error('Could not open PDF');
+  if (doc.isLocked) throw new Error('PDF is password protected');
+  return doc;
+}
+
+function newBitmap(w, h) {
+  // RGB, no alpha channel (32 bpp with padding byte): smaller PNGs.
+  var rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+    null, w, h, 8, 3, false, false, 'NSDeviceRGBColorSpace', 0, 32);
+  var ctx = rep.isNil() ? null : $.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep);
+  if (ctx &amp;&amp; !ctx.isNil()) return { rep: rep, ctx: ctx };
+  // Fallback: RGBA, which every macOS version supports for drawing.
+  rep = $.NSBitmapImageRep.alloc.initWithBitmapDataPlanesPixelsWidePixelsHighBitsPerSampleSamplesPerPixelHasAlphaIsPlanarColorSpaceNameBytesPerRowBitsPerPixel(
+    null, w, h, 8, 4, true, false, 'NSDeviceRGBColorSpace', 0, 0);
+  ctx = $.NSGraphicsContext.graphicsContextWithBitmapImageRep(rep);
+  if (ctx.isNil()) throw new Error('Could not create bitmap ' + w + 'x' + h);
+  return { rep: rep, ctx: ctx };
+}
+
+function renderPage(doc, index, outBase) {
+  var page = doc.pageAtIndex(index);
+  if (page.isNil()) throw new Error('Page ' + (index + 1) + ' not found');
+
+  // Page size in points as displayed (crop box, rotation applied).
+  var box = page.boundsForBox(CROP_BOX);
+  var w = box.size.width, h = box.size.height;
+  var rot = ((page.rotation % 360) + 360) % 360;
+  if (rot === 90 || rot === 270) { var t = w; w = h; h = t; }
+
+  var longPt = Math.max(w, h);
+  var s = Math.max(MIN_LONG_PX / longPt, MIN_DPI / 72);
+  s = Math.min(
+    s,
+    MAX_DPI / 72,
+    MAX_LONG_PX / longPt,
+    MIRO_SHORT_PX / Math.min(w, h),
+    Math.sqrt(MIRO_PIXELS / (w * h))
+  );
+  var pw = Math.max(1, Math.floor(w * s));
+  var ph = Math.max(1, Math.floor(h * s));
+
+  var bmp = newBitmap(pw, ph);
+  var ctx = bmp.ctx;
+
+  $.NSGraphicsContext.saveGraphicsState;
+  $.NSGraphicsContext.setCurrentContext(ctx);
+  ctx.setShouldAntialias(true);
+  ctx.setImageInterpolation(INTERP_HIGH);
+
+  // White paper (PDF pages are transparent by default).
+  $.NSColor.whiteColor.setFill;
+  $.NSBezierPath.fillRect($.NSMakeRect(0, 0, pw, ph));
+
+  // Scale, then let PDFKit draw the page as vectors (handles rotation, crop and annotations).
+  var xf = $.NSAffineTransform.transform;
+  xf.scaleBy(s);
+  xf.concat;
+  page.drawWithBoxToContext(CROP_BOX, ctx.CGContext);
+
+  ctx.flushGraphics;
+  $.NSGraphicsContext.restoreGraphicsState;
+
+  // PNG for drawings and text (lossless, small for line work).
+  // Photo-heavy pages make large PNGs (judged per megapixel): use JPEG for those when it is smaller.
+  var ext = 'png';
+  var data = bmp.rep.representationUsingTypeProperties(PNG, $.NSDictionary.dictionary);
+  if (data.isNil() || data.length &gt; PNG_MAX_BYTES_PER_MP * (pw * ph / 1e6)) {
+    var props = $.NSDictionary.dictionaryWithObjectForKey($(JPEG_QUALITY), $('NSImageCompressionFactor'));
+    var jpg = bmp.rep.representationUsingTypeProperties(JPEG, props);
+    if (!jpg.isNil() &amp;&amp; (data.isNil() || jpg.length &lt; data.length)) { data = jpg; ext = 'jpg'; }
+  }
+  if (data.isNil()) throw new Error('Could not encode page ' + (index + 1));
+  if (data.length &gt; MIRO_BYTES) throw new Error('Page ' + (index + 1) + ' is over Miro\'s 30 MB limit');
+
+  var out = outBase + '.' + ext;
+  if (!data.writeToFileAtomically(out, true)) throw new Error('Could not write ' + out);
+  return out;
+}
+
+function run(argv) {
+  var mode = argv[0];
+  if (mode === 'info' &amp;&amp; argv.length === 2) {
+    return String(openDoc(argv[1]).pageCount);
+  }
+  if (mode === 'page' &amp;&amp; argv.length === 4) {
+    return renderPage(openDoc(argv[1]), parseInt(argv[2], 10), argv[3]);
+  }
+  throw new Error('Usage: info &lt;pdf&gt; | page &lt;pdf&gt; &lt;index&gt; &lt;outBase&gt;');
+}
+END_OF_JXA
+
+notify() {
+  /usr/bin/osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "PDF for Miro"' -e 'end run' "$1" &gt;/dev/null 2&gt;&amp;1
+}
+clean_err() {
+  # "execution error: Error: PDF is password protected (-2700)" -&gt; "PDF is password protected"
+  echo "$1" | tail -n 1 | sed -e 's/^.*execution error: //' -e 's/^Error: //' -e 's/ (-[0-9]*)$//'
+}
+
+failures=()
+made=0
+last=""
+
+for pdf in "$@"; do
+  case "$(echo "$pdf" | tr '[:upper:]' '[:lower:]')" in *.pdf) ;; *) continue ;; esac
+  [ -f "$pdf" ] || continue
+
+  name="$(basename "$pdf")"
+  stem="${name%.*}"
+  dir="$(dirname "$pdf")"
+
+  if ! count="$(/usr/bin/osascript -l JavaScript "$JS" info "$pdf" 2&gt;&amp;1)"; then
+    failures+=("$name: $(clean_err "$count")")
+    continue
+  fi
+  case "$count" in ''|*[!0-9]*) failures+=("$name: could not read page count"); continue ;; esac
+  [ "$count" -gt 0 ] || { failures+=("$name: no pages"); continue; }
+
+  if [ "$count" -eq 1 ]; then
+    outdir="$dir"
+  else
+    outdir="$dir/${stem}_Miro"
+    mkdir -p "$outdir" || { failures+=("$name: could not create folder"); continue; }
+    notify "Converting $name ($count pages)"
+  fi
+  pad=${#count}; [ "$pad" -lt 2 ] &amp;&amp; pad=2
+
+  i=0
+  while [ "$i" -lt "$count" ]; do
+    if [ "$count" -eq 1 ]; then
+      base="$outdir/${stem}_Miro"
+    else
+      base="$outdir/${stem}_p$(printf "%0${pad}d" $((i + 1)))"
+    fi
+    rm -f "$base.png" "$base.jpg"
+    if out="$(/usr/bin/osascript -l JavaScript "$JS" page "$pdf" "$i" "$base" 2&gt;&amp;1)"; then
+      made=$((made + 1))
+      last="$out"
+    else
+      failures+=("$name page $((i + 1)): $(clean_err "$out")")
+    fi
+    i=$((i + 1))
+  done
+done
+
+if [ "$made" -gt 0 ]; then
+  if [ "$made" -eq 1 ]; then notify "1 image ready for Miro"; else notify "$made images ready for Miro"; fi
+  open -R "$last"
+fi
+
+if [ "${#failures[@]}" -gt 0 ]; then
+  msg="$(printf '%s\n' "${failures[@]}")"
+  /usr/bin/osascript -e 'on run argv' \
+    -e 'display dialog ("Some pages could not be converted:" &amp; return &amp; return &amp; (item 1 of argv)) with title "PDF for Miro" buttons {"OK"} default button 1 with icon caution' \
+    -e 'end run' "$msg" &gt;/dev/null 2&gt;&amp;1
+fi
+exit 0
+</string>
+					<key>CheckedForUserDefaultShell</key>
+					<true/>
+					<key>inputMethod</key>
+					<integer>1</integer>
+					<key>shell</key>
+					<string>/bin/bash</string>
+					<key>source</key>
+					<string></string>
+				</dict>
+				<key>BundleIdentifier</key>
+				<string>com.apple.RunShellScript</string>
+				<key>CFBundleVersion</key>
+				<string>2.0.3</string>
+				<key>CanShowSelectedItemsWhenRun</key>
+				<false/>
+				<key>CanShowWhenRun</key>
+				<true/>
+				<key>Category</key>
+				<array>
+					<string>AMCategoryUtilities</string>
+				</array>
+				<key>Class Name</key>
+				<string>RunShellScriptAction</string>
+				<key>InputUUID</key>
+				<string>23E38E6E-3AC6-5B6E-83F1-03FDE031E9D4</string>
+				<key>Keywords</key>
+				<array>
+					<string>Shell</string>
+					<string>Script</string>
+					<string>Command</string>
+					<string>Run</string>
+					<string>Unix</string>
+				</array>
+				<key>OutputUUID</key>
+				<string>7F906FB2-925A-5B68-BC6F-2CD9DF7662E9</string>
+				<key>UUID</key>
+				<string>441F1C74-1E66-5D11-B4B2-F9D4F6AA11B4</string>
+				<key>UnlocalizedApplications</key>
+				<array>
+					<string>Automator</string>
+				</array>
+				<key>arguments</key>
+				<dict>
+					<key>0</key>
+					<dict>
+						<key>default value</key>
+						<integer>0</integer>
+						<key>name</key>
+						<string>inputMethod</string>
+						<key>required</key>
+						<string>0</string>
+						<key>type</key>
+						<string>0</string>
+						<key>uuid</key>
+						<string>0</string>
+					</dict>
+					<key>1</key>
+					<dict>
+						<key>default value</key>
+						<false/>
+						<key>name</key>
+						<string>CheckedForUserDefaultShell</string>
+						<key>required</key>
+						<string>0</string>
+						<key>type</key>
+						<string>0</string>
+						<key>uuid</key>
+						<string>1</string>
+					</dict>
+					<key>2</key>
+					<dict>
+						<key>default value</key>
+						<string></string>
+						<key>name</key>
+						<string>source</string>
+						<key>required</key>
+						<string>0</string>
+						<key>type</key>
+						<string>0</string>
+						<key>uuid</key>
+						<string>2</string>
+					</dict>
+					<key>3</key>
+					<dict>
+						<key>default value</key>
+						<string></string>
+						<key>name</key>
+						<string>COMMAND_STRING</string>
+						<key>required</key>
+						<string>0</string>
+						<key>type</key>
+						<string>0</string>
+						<key>uuid</key>
+						<string>3</string>
+					</dict>
+					<key>4</key>
+					<dict>
+						<key>default value</key>
+						<string>/bin/sh</string>
+						<key>name</key>
+						<string>shell</string>
+						<key>required</key>
+						<string>0</string>
+						<key>type</key>
+						<string>0</string>
+						<key>uuid</key>
+						<string>4</string>
+					</dict>
+				</dict>
+				<key>isViewVisible</key>
+				<integer>1</integer>
+				<key>location</key>
+				<string>309.000000:316.000000</string>
+				<key>nibPath</key>
+				<string>/System/Library/Automator/Run Shell Script.action/Contents/Resources/Base.lproj/main.nib</string>
+			</dict>
+			<key>isViewVisible</key>
+			<integer>1</integer>
+		</dict>
+	</array>
+	<key>connectors</key>
+	<dict/>
+	<key>workflowMetaData</key>
+	<dict>
+		<key>applicationBundleIDsByPath</key>
+		<dict/>
+		<key>applicationPaths</key>
+		<array/>
+		<key>inputTypeIdentifier</key>
+		<string>com.apple.Automator.fileSystemObject.PDF</string>
+		<key>outputTypeIdentifier</key>
+		<string>com.apple.Automator.nothing</string>
+		<key>presentationMode</key>
+		<integer>15</integer>
+		<key>processesInput</key>
+		<false/>
+		<key>serviceInputTypeIdentifier</key>
+		<string>com.apple.Automator.fileSystemObject.PDF</string>
+		<key>serviceOutputTypeIdentifier</key>
+		<string>com.apple.Automator.nothing</string>
+		<key>serviceProcessesInput</key>
+		<false/>
+		<key>systemImageName</key>
+		<string>NSActionTemplate</string>
+		<key>useAutomaticInputType</key>
+		<false/>
+		<key>workflowTypeIdentifier</key>
+		<string>com.apple.Automator.servicesMenu</string>
+	</dict>
+</dict>
+</plist>

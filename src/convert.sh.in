@@ -1,0 +1,79 @@
+#!/bin/bash
+# PDF for Miro v@@VERSION@@ - Finder Quick Action
+# Converts each selected PDF to one image per page, sized to Miro's limits.
+# Single page: "<name>_Miro.png" next to the PDF. Multipage: folder "<name>_Miro" with "<name>_p01.png" etc.
+# Each page is rendered in its own process so memory stays flat on large drawing sets.
+
+VERSION="@@VERSION@@"
+JS="$(mktemp -t pdf_for_miro)" || exit 1
+trap 'rm -f "$JS"' EXIT
+cat > "$JS" <<'END_OF_JXA'
+@@RENDER_PAGE_JS@@
+END_OF_JXA
+
+notify() {
+  /usr/bin/osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title "PDF for Miro"' -e 'end run' "$1" >/dev/null 2>&1
+}
+clean_err() {
+  # "execution error: Error: PDF is password protected (-2700)" -> "PDF is password protected"
+  echo "$1" | tail -n 1 | sed -e 's/^.*execution error: //' -e 's/^Error: //' -e 's/ (-[0-9]*)$//'
+}
+
+failures=()
+made=0
+last=""
+
+for pdf in "$@"; do
+  case "$(echo "$pdf" | tr '[:upper:]' '[:lower:]')" in *.pdf) ;; *) continue ;; esac
+  [ -f "$pdf" ] || continue
+
+  name="$(basename "$pdf")"
+  stem="${name%.*}"
+  dir="$(dirname "$pdf")"
+
+  if ! count="$(/usr/bin/osascript -l JavaScript "$JS" info "$pdf" 2>&1)"; then
+    failures+=("$name: $(clean_err "$count")")
+    continue
+  fi
+  case "$count" in ''|*[!0-9]*) failures+=("$name: could not read page count"); continue ;; esac
+  [ "$count" -gt 0 ] || { failures+=("$name: no pages"); continue; }
+
+  if [ "$count" -eq 1 ]; then
+    outdir="$dir"
+  else
+    outdir="$dir/${stem}_Miro"
+    mkdir -p "$outdir" || { failures+=("$name: could not create folder"); continue; }
+    notify "Converting $name ($count pages)"
+  fi
+  pad=${#count}; [ "$pad" -lt 2 ] && pad=2
+
+  i=0
+  while [ "$i" -lt "$count" ]; do
+    if [ "$count" -eq 1 ]; then
+      base="$outdir/${stem}_Miro"
+    else
+      base="$outdir/${stem}_p$(printf "%0${pad}d" $((i + 1)))"
+    fi
+    rm -f "$base.png" "$base.jpg"
+    if out="$(/usr/bin/osascript -l JavaScript "$JS" page "$pdf" "$i" "$base" 2>&1)"; then
+      made=$((made + 1))
+      last="$out"
+    else
+      failures+=("$name page $((i + 1)): $(clean_err "$out")")
+    fi
+    i=$((i + 1))
+  done
+done
+
+if [ "$made" -gt 0 ]; then
+  if [ "$made" -eq 1 ]; then notify "1 image ready for Miro"; else notify "$made images ready for Miro"; fi
+  open -R "$last"
+fi
+
+if [ "${#failures[@]}" -gt 0 ]; then
+  msg="$(printf '%s\n' "${failures[@]}")"
+  /usr/bin/osascript -e 'on run argv' \
+    -e 'display dialog ("Some pages could not be converted:" & return & return & (item 1 of argv)) with title "PDF for Miro" buttons {"OK"} default button 1 with icon caution' \
+    -e 'end run' "$msg" >/dev/null 2>&1
+fi
+exit 0
